@@ -1,0 +1,6 @@
+{
+  "name": "BUILDLOG",
+  "description": "Watch software being built live — real-time terminal output, GitHub commits, CI builds, roadmaps, and daily development logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

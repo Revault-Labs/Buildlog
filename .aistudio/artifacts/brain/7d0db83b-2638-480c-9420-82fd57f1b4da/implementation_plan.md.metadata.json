@@ -1,0 +1,6 @@
+{
+  "summary": "Rencana pembersihan dan penguatan keamanan Revault Build Log menjadi showcase publik read-only tanpa Sign Up publik, allowlist ADMIN_EMAILS, WebSocket viewer 100% read-only, dan konfigurasi .env terpusat.",
+  "updatedAt": "2026-12-19T12:26:07.566601983Z",
+  "requestFeedback": true,
+  "userFacing": true
+}
