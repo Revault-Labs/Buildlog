@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { app } from '../server/app.ts';
 import { getPlatformHealth } from '../server/config.ts';
 
 function requestPaths(req: Request): string[] {
@@ -23,10 +24,9 @@ export default async function handler(req: Request, res: Response): Promise<void
   }
 
   try {
-    const { app } = await import('../server/app.ts');
     app(req, res);
   } catch (error) {
-    console.error('[api] Failed to initialize Express application', error);
+    console.error('[api] Express request handler failed', error);
     if (res.headersSent) {
       res.end();
       return;
