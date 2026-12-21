@@ -39,8 +39,77 @@ interface BufferedEntry {
   session_id: string | null;
 }
 
+const ANSI_ESCAPE = String.fromCharCode(0x1b);
+const ANSI_REGEX = new RegExp(`${ANSI_ESCAPE}\\[[0-9;]*[A-Za-z]`, 'g');
+
 function stripAnsi(str: string): string {
-  return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  return str.replace(ANSI_REGEX, '');
+}
+
+function colorizeSingleLine(raw: string): string {
+  const line = stripAnsi(raw);
+
+  // Header: [1/5] 🔵 CLEAN README.md (+0/-0) [HTTP 201]
+  const header = line.match(
+    /^(\[\d+\/\d+\]\s*)(🔵|🟢|🟡)?\s*(CLEAN|CHANGED|SKIP)?\s*([^\s(]+)(.*)$/,
+  );
+  if (header) {
+    const [, idx, icon = '', status = '', filePath, rest] = header;
+    const statusColor =
+      status === 'CHANGED'
+        ? '\x1b[1;32m'
+        : status === 'SKIP'
+          ? '\x1b[1;33m'
+          : '\x1b[1;36m';
+    const coloredRest = rest.replace(/(\[HTTP \d+\])/, '\x1b[90m$1\x1b[0m');
+    return `\x1b[90m${idx}\x1b[0m${icon} ${statusColor}${status}\x1b[0m \x1b[1;34m${filePath}\x1b[0m\x1b[37m${coloredRest}\x1b[0m`;
+  }
+
+  // Tree lines: "  ├─ ..." / "  │   12 | ..." / "  └─ ..."
+  const tree = line.match(/^(\s*[├└│─]+\s?)(.*)$/);
+  if (tree) {
+    const [, prefix, body] = tree;
+    const coloredPrefix = `\x1b[90m${prefix}\x1b[0m`;
+    const trimmed = body.trimStart();
+
+    if (trimmed.startsWith('+') && !trimmed.startsWith('+++')) {
+      return `${coloredPrefix}\x1b[32m${body}\x1b[0m`;
+    }
+    if (trimmed.startsWith('-') && !trimmed.startsWith('---')) {
+      return `${coloredPrefix}\x1b[31m${body}\x1b[0m`;
+    }
+    if (trimmed.startsWith('@@')) {
+      return `${coloredPrefix}\x1b[36m${body}\x1b[0m`;
+    }
+
+    const codeLine = body.match(/^(\s*\d+\s*\|\s?)(.*)$/);
+    if (codeLine) {
+      const [, lineNo, code] = codeLine;
+      const highlighted = code
+        .replace(/(\/\/.*$|#.*$)/g, '\x1b[90m$1\x1b[0m')
+        .replace(
+          /("(?:\\.|[^"])*"|'(?:\\.|[^'])*'|`(?:\\.|[^`])*`)/g,
+          '\x1b[33m$1\x1b[0m',
+        )
+        .replace(
+          /\b(export|import|from|function|async|await|const|let|var|return|if|else|for|while|class|interface|type|def)\b/g,
+          '\x1b[35m$1\x1b[0m',
+        )
+        .replace(/\b(\d+)\b/g, '\x1b[36m$1\x1b[0m');
+      return `${coloredPrefix}\x1b[90m${lineNo}\x1b[0m\x1b[37m${highlighted}\x1b[0m`;
+    }
+
+    return `${coloredPrefix}\x1b[37m${body}\x1b[0m`;
+  }
+
+  return `\x1b[37m${line}\x1b[0m`;
+}
+
+function colorizeOutput(raw: string): string {
+  return raw
+    .split(/\r?\n/)
+    .map(colorizeSingleLine)
+    .join('\n');
 }
 
 export function LiveTerminalPanel({
@@ -96,7 +165,8 @@ export function LiveTerminalPanel({
       const prefix = i === 0 ? `[${ts}] ` : '           ';
       renderedLineTextsRef.current.push(stripAnsi(`${prefix}${line}`));
     });
-    const formatted = `\x1b[90m[${ts}]\x1b[0m ${clean}`;
+    const colored = colorizeOutput(clean);
+    const formatted = `\x1b[90m[${ts}]\x1b[0m ${colored}`;
     term.writeln(formatted);
     if (autoScrollRef.current) {
       term.scrollToBottom();
@@ -168,9 +238,13 @@ export function LiveTerminalPanel({
         black: '#101014',
         brightBlack: '#8c8c96',
         green: '#2fd39c',
+        brightGreen: '#69f0ae',
         yellow: '#ffb347',
         blue: '#74aaff',
         cyan: '#74d6ff',
+        brightCyan: '#89ddff',
+        magenta: '#c792ea',
+        brightMagenta: '#e2b9ff',
         red: '#ff6259',
         white: '#ffffff',
       },
@@ -211,13 +285,14 @@ export function LiveTerminalPanel({
   }, [project.id, project.terminal_public, authToken, writeEntryToTerm]);
 
   useEffect(() => {
-    setTimeout(() => {
+    const timer = window.setTimeout(() => {
       try {
         fitRef.current?.fit();
       } catch {
         // Ignore fit error
       }
     }, 60);
+    return () => window.clearTimeout(timer);
   }, [expanded, searchOpen]);
 
   useEffect(() => {
@@ -392,9 +467,7 @@ export function LiveTerminalPanel({
         expanded
           ? 'fixed inset-4 z-50 flex flex-col rounded-none border border-accent/50 bg-bg-raised overflow-hidden'
           : `rounded-none border bg-bg-raised overflow-hidden ${
-              isActiveLiveBorder
-                ? 'border-accent/50'
-                : 'border-line'
+              isActiveLiveBorder ? 'border-accent/50' : 'border-line'
             }`
       }
     >
@@ -589,7 +662,11 @@ export function LiveTerminalPanel({
       </div>
 
       {/* Terminal Body */}
-      <div className={`relative bg-[#060607] bg-scanlines p-3 ${expanded ? 'flex-1 min-h-0' : 'h-[420px]'}`}>
+      <div
+        className={`relative bg-[#060607] bg-scanlines p-3 ${
+          expanded ? 'flex-1 min-h-0' : 'h-[420px]'
+        }`}
+      >
         {!project.terminal_public && !authToken ? (
           <div className="flex h-full flex-col items-center justify-center text-center px-6">
             <TerminalIcon className="h-7 w-7 text-[#f2f1ee]/55 mb-3" />
