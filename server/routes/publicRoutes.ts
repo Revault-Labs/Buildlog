@@ -1,11 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import {
-  getAppUrl,
-  getGitHubConfig,
-  getHeartbeatTimeoutSeconds,
-  getSupabaseServerConfig,
-} from '../config.ts';
+import { getPlatformHealth } from '../config.ts';
 import { subscribeProjectStream } from '../realtime.ts';
 import { redactSecrets } from '../security.ts';
 import { computeProjectStatus, computeRoadmapProgress } from '../statusEngine.ts';
@@ -218,16 +213,7 @@ function buildCommitsList(
 }
 
 publicRouter.get('/health', (_req, res) => {
-  const sb = getSupabaseServerConfig();
-  const gh = getGitHubConfig();
-  res.json({
-    supabaseConfigured: sb.isConfigured,
-    supabaseClientConfigured: sb.isClientConfigured,
-    githubOAuthConfigured: gh.isOAuthConfigured,
-    githubWebhookConfigured: gh.isWebhookConfigured,
-    appUrl: getAppUrl(),
-    heartbeatTimeoutSeconds: getHeartbeatTimeoutSeconds(),
-  });
+  res.json(getPlatformHealth());
 });
 
 async function buildProjectSummaries(projects: Project[]): Promise<PublicProjectSummary[]> {

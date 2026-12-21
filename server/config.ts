@@ -1,7 +1,15 @@
-import 'dotenv/config';
+function getDeploymentUrl(): string | undefined {
+  const productionUrl = process.env['VERCEL_PROJECT_PRODUCTION_URL'];
+  const deploymentUrl = process.env['VERCEL_URL'];
+  return process.env['VERCEL_ENV'] === 'production'
+    ? productionUrl || deploymentUrl
+    : deploymentUrl || productionUrl;
+}
 
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
+  const deploymentUrl = getDeploymentUrl();
+  const fallbackUrl = deploymentUrl ? `https://${deploymentUrl}` : 'http://localhost:3000';
+  const raw = process.env['APP_URL'] || fallbackUrl;
   return raw.replace(/\/+$/, '');
 }
 
@@ -9,7 +17,8 @@ export function getExpectedOrigin(): string {
   try {
     return new URL(getAppUrl()).origin;
   } catch {
-    return 'http://localhost:3000';
+    const deploymentUrl = getDeploymentUrl();
+    return deploymentUrl ? `https://${deploymentUrl}` : 'http://localhost:3000';
   }
 }
 
@@ -57,6 +66,19 @@ export function getAdminEmails(): string[] {
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
+}
+
+export function getPlatformHealth() {
+  const supabase = getSupabaseServerConfig();
+  const github = getGitHubConfig();
+  return {
+    supabaseConfigured: supabase.isConfigured,
+    supabaseClientConfigured: supabase.isClientConfigured,
+    githubOAuthConfigured: github.isOAuthConfigured,
+    githubWebhookConfigured: github.isWebhookConfigured,
+    appUrl: getAppUrl(),
+    heartbeatTimeoutSeconds: getHeartbeatTimeoutSeconds(),
+  };
 }
 
 export function isAdminEmailAllowed(email: string | null | undefined): boolean {

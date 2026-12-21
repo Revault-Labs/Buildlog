@@ -1,6 +1,10 @@
 {
   "rewrites": [
     {
+      "source": "/api/health",
+      "destination": "/api/index?__health=1"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index"
     },
