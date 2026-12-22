@@ -41,6 +41,7 @@ interface BufferedEntry {
 
 const ANSI_ESCAPE = String.fromCharCode(0x1b);
 const ANSI_REGEX = new RegExp(`${ANSI_ESCAPE}\\[[0-9;]*[A-Za-z]`, 'g');
+const POLL_ACTIVE_WINDOW_MS = 30_000;
 
 function stripAnsi(str: string): string {
   return str.replace(ANSI_REGEX, '');
@@ -151,6 +152,7 @@ export function LiveTerminalPanel({
   const [wsState, setWsState] = useState<WsState>(
     project.terminal_public || authToken ? 'connecting' : 'disabled',
   );
+  const [pollingHealthy, setPollingHealthy] = useState(false);
   const [agentConnected, setAgentConnected] = useState(false);
   const [sessions, setSessions] = useState<DevelopmentSession[]>(initialSessions);
   const [selectedSessionId, setSelectedSessionId] = useState<string>('all');
@@ -452,7 +454,10 @@ export function LiveTerminalPanel({
 
   // Fallback polling ketika WebSocket tidak aktif (mis. di Vercel tanpa WS proxy)
   useEffect(() => {
-    if ((!project.terminal_public && !authToken) || wsState === 'connected') return;
+    if ((!project.terminal_public && !authToken) || wsState === 'connected') {
+      setPollingHealthy(false);
+      return;
+    }
 
     let cancelled = false;
 
@@ -467,7 +472,11 @@ export function LiveTerminalPanel({
               : { 'Cache-Control': 'no-cache' },
           },
         );
-        if (!res.ok || cancelled) return;
+        if (!res.ok || cancelled) {
+          if (!cancelled) setPollingHealthy(false);
+          return;
+        }
+        setPollingHealthy(true);
 
         const data = (await res.json()) as {
           events?: Array<{
@@ -501,7 +510,7 @@ export function LiveTerminalPanel({
           appendEntries(terminalRows);
         }
       } catch {
-        // Abaikan error polling sementara
+        if (!cancelled) setPollingHealthy(false);
       }
     };
 
@@ -556,24 +565,42 @@ export function LiveTerminalPanel({
   const repoLabel = project.repository_full_name || project.slug;
   const branchLabel = displayedSession?.branch || project.default_branch || 'main';
 
-  const streamTone =
-    wsState === 'connected' && agentConnected
+  const hasRecentOutput = useMemo(() => {
+    if (!lastChunkAt) return false;
+    const ts = Date.parse(lastChunkAt);
+    if (Number.isNaN(ts)) return false;
+    return Date.now() - ts <= POLL_ACTIVE_WINDOW_MS;
+  }, [lastChunkAt, entryVersion]);
+
+  const isWsLive = wsState === 'connected';
+  const isPollingFallback =
+    wsState !== 'disabled' && !isWsLive && (pollingHealthy || Boolean(statusInfo.activeSession));
+
+  const streamTone: 'green' | 'blue' | 'gray' = isWsLive
+    ? agentConnected
       ? 'green'
-      : wsState === 'connected' || wsState === 'reconnecting'
-        ? 'blue'
-        : 'gray';
-  const streamLabel =
-    wsState === 'connected'
-      ? agentConnected
-        ? 'Stream connected · Agent active'
-        : 'Stream connected · Waiting for output'
-      : wsState === 'reconnecting'
-        ? 'Reconnecting (polling fallback)...'
-        : wsState === 'disabled'
-          ? 'Public stream disabled'
+      : 'blue'
+    : isPollingFallback
+      ? hasRecentOutput || Boolean(statusInfo.activeSession)
+        ? 'green'
+        : 'blue'
+      : 'gray';
+
+  const streamLabel = isWsLive
+    ? agentConnected
+      ? 'Stream connected · Agent active'
+      : 'Stream connected · Waiting for output'
+    : wsState === 'disabled'
+      ? 'Public stream disabled'
+      : isPollingFallback
+        ? hasRecentOutput
+          ? 'Polling active · Agent streaming'
+          : 'Polling active · Live feed'
+        : wsState === 'reconnecting'
+          ? 'Reconnecting (polling fallback)...'
           : 'Disconnected (polling fallback)';
 
-  const isActiveLiveBorder = wsState === 'connected' && agentConnected;
+  const isActiveLiveBorder = (isWsLive && agentConnected) || (isPollingFallback && hasRecentOutput);
 
   return (
     <section
@@ -598,7 +625,7 @@ export function LiveTerminalPanel({
           <LedIndicator
             tone={streamTone}
             label={streamLabel}
-            pulse={wsState === 'connected' && agentConnected}
+            pulse={isActiveLiveBorder}
           />
         </div>
 
