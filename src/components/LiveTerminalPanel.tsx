@@ -47,7 +47,10 @@ function stripAnsi(str: string): string {
 }
 
 function entryKey(occurredAt: string, output: string): string {
-  return `${occurredAt}::${stripAnsi(output).trim()}`;
+  const normalizedTs = Number.isNaN(Date.parse(occurredAt))
+    ? occurredAt
+    : String(Date.parse(occurredAt));
+  return `${normalizedTs}::${stripAnsi(output).trim()}`;
 }
 
 function colorizeSingleLine(raw: string): string {
@@ -317,6 +320,7 @@ export function LiveTerminalPanel({
     for (const row of initialFiltered) {
       writeEntryToTerm(term, row);
     }
+    setHasOutput(initialFiltered.length > 0);
 
     const onResize = () => {
       try {
@@ -352,6 +356,15 @@ export function LiveTerminalPanel({
       return;
     }
 
+    const rawWsEnv = (import.meta as unknown as { env?: Record<string, string> })
+      .env?.VITE_TERMINAL_WS_URL;
+
+    // Jika tidak ada VITE_TERMINAL_WS_URL dan host adalah Vercel, hindari spam WS gagal
+    if (!rawWsEnv && window.location.hostname.endsWith('vercel.app')) {
+      setWsState('disconnected');
+      return;
+    }
+
     let closedByEffect = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
@@ -363,8 +376,6 @@ export function LiveTerminalPanel({
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const tokenQuery = authToken ? `&token=${encodeURIComponent(authToken)}` : '';
-      const rawWsEnv = (import.meta as unknown as { env?: Record<string, string> })
-        .env?.VITE_TERMINAL_WS_URL;
       const wsBase = rawWsEnv
         ? rawWsEnv.replace(/\/+$/, '').replace(/^http/, 'ws')
         : `${proto}//${window.location.host}`;
@@ -448,9 +459,12 @@ export function LiveTerminalPanel({
     const pollLogs = async () => {
       try {
         const res = await fetch(
-          `/api/projects/${encodeURIComponent(project.slug)}/events?limit=100`,
+          `/api/projects/${encodeURIComponent(project.slug)}/events?limit=100&_t=${Date.now()}`,
           {
-            headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+            cache: 'no-store',
+            headers: authToken
+              ? { Authorization: `Bearer ${authToken}`, 'Cache-Control': 'no-cache' }
+              : { 'Cache-Control': 'no-cache' },
           },
         );
         if (!res.ok || cancelled) return;
@@ -462,7 +476,7 @@ export function LiveTerminalPanel({
             output?: string;
             occurred_at?: string;
             created_at?: string;
-            metadata?: { session_id?: string | null };
+            metadata?: { session_id?: string | null; preview?: string | null };
           }>;
         };
 
@@ -470,11 +484,18 @@ export function LiveTerminalPanel({
         const terminalRows = rows
           .filter((r) => !r.event_type || r.event_type === 'terminal_output')
           .reverse()
-          .map((r) => ({
-            output: r.output ?? r.message ?? '',
-            occurred_at: r.occurred_at || r.created_at || new Date().toISOString(),
-            session_id: r.metadata?.session_id ?? null,
-          }));
+          .map((r) => {
+            const base = r.output ?? r.message ?? '';
+            const preview =
+              typeof r.metadata?.preview === 'string' && r.metadata.preview.trim()
+                ? `\n${r.metadata.preview.trimEnd()}`
+                : '';
+            return {
+              output: `${base}${preview}`,
+              occurred_at: r.occurred_at || r.created_at || new Date().toISOString(),
+              session_id: r.metadata?.session_id ?? null,
+            };
+          });
 
         if (!cancelled && terminalRows.length > 0) {
           appendEntries(terminalRows);
