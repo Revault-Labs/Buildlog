@@ -46,6 +46,10 @@ function stripAnsi(str: string): string {
   return str.replace(ANSI_REGEX, '');
 }
 
+function entryKey(occurredAt: string, output: string): string {
+  return `${occurredAt}::${stripAnsi(output).trim()}`;
+}
+
 function colorizeSingleLine(raw: string): string {
   const line = stripAnsi(raw);
 
@@ -133,13 +137,16 @@ export function LiveTerminalPanel({
       session_id: l.session_id ?? null,
     })),
   );
+  const seenKeysRef = useRef<Set<string>>(
+    new Set(initialLogs.map((l) => entryKey(l.occurred_at, l.output))),
+  );
   const renderedLineTextsRef = useRef<string[]>([]);
 
   const [paused, setPaused] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [expanded, setExpanded] = useState(false);
   const [wsState, setWsState] = useState<WsState>(
-    project.terminal_public ? 'connecting' : 'disabled',
+    project.terminal_public || authToken ? 'connecting' : 'disabled',
   );
   const [agentConnected, setAgentConnected] = useState(false);
   const [sessions, setSessions] = useState<DevelopmentSession[]>(initialSessions);
@@ -190,6 +197,50 @@ export function LiveTerminalPanel({
     },
     [writeEntryToTerm],
   );
+
+  const appendEntries = useCallback(
+    (incoming: BufferedEntry[]) => {
+      let added = 0;
+      for (const item of incoming) {
+        const key = entryKey(item.occurred_at, item.output);
+        if (!item.output.trim() || seenKeysRef.current.has(key)) continue;
+        seenKeysRef.current.add(key);
+
+        if (pausedRef.current) {
+          pendingBufferRef.current.push(item);
+        } else {
+          entriesRef.current.push(item);
+          if (
+            termRef.current &&
+            (selectedSessionRef.current === 'all' ||
+              item.session_id === selectedSessionRef.current)
+          ) {
+            writeEntryToTerm(termRef.current, item);
+            setHasOutput(true);
+          }
+        }
+        setLastChunkAt(item.occurred_at);
+        added += 1;
+      }
+
+      if (added > 0) {
+        setAgentConnected(true);
+        setEntryVersion((v) => v + 1);
+      }
+    },
+    [writeEntryToTerm],
+  );
+
+  useEffect(() => {
+    if (initialLogs.length === 0) return;
+    appendEntries(
+      initialLogs.map((l) => ({
+        output: l.output,
+        occurred_at: l.occurred_at,
+        session_id: l.session_id ?? null,
+      })),
+    );
+  }, [initialLogs, appendEntries]);
 
   useEffect(() => {
     autoScrollRef.current = autoScroll;
@@ -312,7 +363,12 @@ export function LiveTerminalPanel({
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const tokenQuery = authToken ? `&token=${encodeURIComponent(authToken)}` : '';
-      const wsUrl = `${proto}//${window.location.host}/ws/terminal?slug=${encodeURIComponent(
+      const rawWsEnv = (import.meta as unknown as { env?: Record<string, string> })
+        .env?.VITE_TERMINAL_WS_URL;
+      const wsBase = rawWsEnv
+        ? rawWsEnv.replace(/\/+$/, '').replace(/^http/, 'ws')
+        : `${proto}//${window.location.host}`;
+      const wsUrl = `${wsBase}/ws/terminal?slug=${encodeURIComponent(
         project.slug,
       )}${tokenQuery}`;
 
@@ -340,40 +396,23 @@ export function LiveTerminalPanel({
             if (Array.isArray(msg.sessions) && msg.sessions.length > 0) {
               setSessions(msg.sessions);
             }
-            if (msg.history && msg.history.length > 0 && entriesRef.current.length === 0) {
-              entriesRef.current = msg.history.map((h) => ({
-                output: h.output,
-                occurred_at: h.occurred_at,
-                session_id: h.session_id ?? null,
-              }));
-              redrawSessionEntries(selectedSessionRef.current);
-              setLastChunkAt(msg.history[msg.history.length - 1].occurred_at);
-              setEntryVersion((v) => v + 1);
+            if (msg.history && msg.history.length > 0) {
+              appendEntries(
+                msg.history.map((h) => ({
+                  output: h.output,
+                  occurred_at: h.occurred_at,
+                  session_id: h.session_id ?? null,
+                })),
+              );
             }
           } else if (msg.type === 'output' && typeof msg.output === 'string') {
-            setAgentConnected(true);
-            const tsIso = msg.occurred_at || new Date().toISOString();
-            setLastChunkAt(tsIso);
-            const entry: BufferedEntry = {
-              output: msg.output,
-              occurred_at: tsIso,
-              session_id: msg.session_id ?? null,
-            };
-
-            if (pausedRef.current) {
-              pendingBufferRef.current.push(entry);
-            } else {
-              entriesRef.current.push(entry);
-              if (
-                termRef.current &&
-                (selectedSessionRef.current === 'all' ||
-                  entry.session_id === selectedSessionRef.current)
-              ) {
-                writeEntryToTerm(termRef.current, entry);
-                setHasOutput(true);
-              }
-              setEntryVersion((v) => v + 1);
-            }
+            appendEntries([
+              {
+                output: msg.output,
+                occurred_at: msg.occurred_at || new Date().toISOString(),
+                session_id: msg.session_id ?? null,
+              },
+            ]);
           } else if (msg.type === 'restricted') {
             setWsState('disabled');
           }
@@ -398,7 +437,61 @@ export function LiveTerminalPanel({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [project.slug, project.terminal_public, authToken, redrawSessionEntries, writeEntryToTerm]);
+  }, [project.slug, project.terminal_public, authToken, appendEntries]);
+
+  // Fallback polling ketika WebSocket tidak aktif (mis. di Vercel tanpa WS proxy)
+  useEffect(() => {
+    if ((!project.terminal_public && !authToken) || wsState === 'connected') return;
+
+    let cancelled = false;
+
+    const pollLogs = async () => {
+      try {
+        const res = await fetch(
+          `/api/projects/${encodeURIComponent(project.slug)}/events?limit=100`,
+          {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+          },
+        );
+        if (!res.ok || cancelled) return;
+
+        const data = (await res.json()) as {
+          events?: Array<{
+            event_type?: string;
+            message?: string;
+            output?: string;
+            occurred_at?: string;
+            created_at?: string;
+            metadata?: { session_id?: string | null };
+          }>;
+        };
+
+        const rows = Array.isArray(data.events) ? data.events : [];
+        const terminalRows = rows
+          .filter((r) => !r.event_type || r.event_type === 'terminal_output')
+          .reverse()
+          .map((r) => ({
+            output: r.output ?? r.message ?? '',
+            occurred_at: r.occurred_at || r.created_at || new Date().toISOString(),
+            session_id: r.metadata?.session_id ?? null,
+          }));
+
+        if (!cancelled && terminalRows.length > 0) {
+          appendEntries(terminalRows);
+        }
+      } catch {
+        // Abaikan error polling sementara
+      }
+    };
+
+    pollLogs();
+    const timer = window.setInterval(pollLogs, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [project.slug, project.terminal_public, authToken, wsState, appendEntries]);
 
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -454,10 +547,10 @@ export function LiveTerminalPanel({
         ? 'Stream connected · Agent active'
         : 'Stream connected · Waiting for output'
       : wsState === 'reconnecting'
-        ? 'Reconnecting...'
+        ? 'Reconnecting (polling fallback)...'
         : wsState === 'disabled'
           ? 'Public stream disabled'
-          : 'Disconnected';
+          : 'Disconnected (polling fallback)';
 
   const isActiveLiveBorder = wsState === 'connected' && agentConnected;
 
@@ -692,8 +785,8 @@ export function LiveTerminalPanel({
                   {wsState === 'connected'
                     ? 'This panel is display-only. Live stdout/stderr will appear here automatically once the server agent emits output.'
                     : wsState === 'reconnecting'
-                      ? 'Reconnecting to the read-only terminal stream...'
-                      : 'Waiting for the backend terminal stream to become available.'}
+                      ? 'Reconnecting to the read-only terminal stream (polling fallback active)...'
+                      : 'Waiting for the backend terminal stream (polling fallback active)...'}
                 </p>
                 {lastChunkAt && (
                   <p className="mt-2 font-mono text-[11px] text-[#f2f1ee]/45 tabular-nums">
